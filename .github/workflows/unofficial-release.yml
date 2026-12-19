@@ -116,7 +116,7 @@ jobs:
 
   build-macos:
     name: macOS (arm64 / Qt6 / DMG)
-    runs-on: macos-14
+    runs-on: macos-15
     defaults:
       run:
         shell: bash
