@@ -1,0 +1,365 @@
+# Unofficial Cross-Platform Snapshot Release Workflow (CMake / Qt6)
+#
+# Builds hardened, self-contained Release packages for Linux (AppImage),
+# macOS (DMG), and Windows (Portable ZIP/7z) from the pinned CMake + Qt6
+# super-project, generates SHA256SUMS.txt, and publishes a GitHub Release.
+#
+# Security posture:
+#   - Built in public CI from pinned submodule commits (no --remote)
+#   - RS_RNPLIB=ON (modern librnp PGP backend), RS_SQLCIPHER=ON
+#   - RS_DEVELOPMENT_BUILD=OFF, CMAKE_BUILD_TYPE=Release
+#   - Autologin is NOT enabled
+#   - Plugins are OFF (VOIP/FeedReader are still Qt5-only)
+#   - Least-privilege permissions (contents: write only in the release job)
+#
+# Triggers:
+#   - Manual run via Actions -> "Unofficial Release (CMake / Qt6)"
+#   - Tag push matching: v*-unofficial-* (e.g. v0.6.7-unofficial-20261219)
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+name: Unofficial Release (CMake / Qt6)
+
+on:
+  push:
+    tags:
+      - 'v*-unofficial-*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (leave blank for v0.6.7-unofficial-YYYYMMDD)'
+        required: false
+        default: ''
+        type: string
+      draft:
+        description: 'Create as a draft release for review before publishing'
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: 'Mark release as a pre-release (recommended for unofficial snapshots)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Linux (Ubuntu 24.04 / Qt6 / AppImage)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Init submodules (pinned commits)
+        run: |
+          git submodule update --init \
+            libbitdht/ libretroshare/ openpgpsdk/ retroshare-webui/
+          git submodule update --init --recursive \
+            supportlibs/librnp
+          git submodule update --init \
+            supportlibs/restbed supportlibs/libsam3 \
+            supportlibs/udp-discovery-cpp supportlibs/rapidjson
+          git --no-pager -C libretroshare log --max-count 1 --oneline
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential g++ cmake ninja-build pkg-config git curl file \
+            qt6-base-dev qt6-base-dev-tools qt6-multimedia-dev libqt6svg6-dev \
+            qt6-5compat-dev qt6-tools-dev qt6-tools-dev-tools \
+            libssl-dev zlib1g-dev libbz2-dev libbotan-2-dev libjson-c-dev \
+            libasio-dev libsqlcipher-dev \
+            libspeex-dev libspeexdsp-dev libminiupnpc-dev \
+            libavcodec-dev libavutil-dev \
+            libx11-dev libxss-dev \
+            libxml2-dev libxslt1-dev libcurl4-openssl-dev \
+            doxygen python3
+
+      - name: CMake configure
+        run: >
+          cmake -G Ninja -B Build-cmake -S .
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_INSTALL_PREFIX=/usr
+          -DRS_DEVELOPMENT_BUILD=OFF
+          -DRS_SERVICE_DESKTOP=ON
+          -DRS_RNPLIB=ON -DRS_JSON_API=ON -DRS_WEBUI=ON
+          -DRS_SERVICE_TERMINAL_WEBUI_PASSWORD=ON
+          -DRS_GUI=ON -DRS_SERVICE=ON -DRS_FRIENDSERVER=ON
+          -DRS_PLUGINS=OFF -DRS_FORUM_DEEP_INDEX=OFF
+          -DRS_USE_I2P_SAM3=ON -DRS_BITDHT=ON -DRS_MINIUPNPC=ON
+          -DRS_BRODCAST_DISCOVERY=ON -DRS_SQLCIPHER=ON
+
+      - name: CMake build
+        run: cmake --build Build-cmake -j$(nproc)
+
+      - name: Package AppImage
+        run: |
+          chmod +x build_scripts/AppImage/deploy-linux-cmake.sh
+          ./build_scripts/AppImage/deploy-linux-cmake.sh
+          ls -lh Build-cmake/*.AppImage
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: Build-cmake/*.AppImage
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (arm64 / Qt6 / DMG)
+    runs-on: macos-14
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Init submodules (pinned commits)
+        run: |
+          git submodule update --init \
+            libbitdht/ libretroshare/ openpgpsdk/ retroshare-webui/
+          git submodule update --init --recursive \
+            supportlibs/librnp
+          git submodule update --init \
+            supportlibs/restbed supportlibs/libsam3 \
+            supportlibs/udp-discovery-cpp supportlibs/rapidjson
+          git --no-pager -C libretroshare log --max-count 1 --oneline
+
+      - name: Install Homebrew dependencies
+        run: >
+          brew install
+          ninja qt openssl@3 botan@2 sqlcipher miniupnpc
+          json-c asio speex speexdsp ffmpeg
+          libxml2 libxslt bzip2 zlib rapidjson doxygen
+
+      - name: CMake configure
+        run: |
+          HB="$(brew --prefix)"
+          QT6="$(brew --prefix qt)"
+          IFLAGS="-I$HB/include"; for d in "$HB"/opt/*/include; do IFLAGS="$IFLAGS -I$d"; done
+          LFLAGS="-L$HB/lib";     for d in "$HB"/opt/*/lib;     do LFLAGS="$LFLAGS -L$d"; done
+          PREFIX="$QT6;$HB";      for d in "$HB"/opt/*;          do PREFIX="$PREFIX;$d"; done
+          cmake -G Ninja -B Build-cmake -S . \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DQt6_DIR="$QT6/lib/cmake/Qt6" \
+            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+            -DBOTAN_ROOT_DIR="$(brew --prefix botan@2)" \
+            -DRS_DEVELOPMENT_BUILD=OFF \
+            -DRS_RNPLIB=ON -DRS_JSON_API=ON -DRS_WEBUI=ON \
+            -DRS_SERVICE_TERMINAL_WEBUI_PASSWORD=ON \
+            -DRS_GUI=ON -DRS_SERVICE=ON -DRS_FRIENDSERVER=ON \
+            -DRS_PLUGINS=OFF -DRS_FORUM_DEEP_INDEX=OFF \
+            -DRS_USE_I2P_SAM3=ON -DRS_BITDHT=ON -DRS_MINIUPNPC=ON \
+            -DRS_BRODCAST_DISCOVERY=ON -DRS_SQLCIPHER=ON \
+            -DCMAKE_C_FLAGS="$IFLAGS" -DCMAKE_CXX_FLAGS="$IFLAGS" \
+            -DCMAKE_EXE_LINKER_FLAGS="$LFLAGS" \
+            -DCMAKE_SHARED_LINKER_FLAGS="$LFLAGS" \
+            -DCMAKE_MODULE_LINKER_FLAGS="$LFLAGS"
+
+      - name: CMake build
+        run: cmake --build Build-cmake -j$(sysctl -n hw.ncpu)
+
+      - name: Package macOS DMG
+        run: |
+          export PATH="$(brew --prefix qt)/bin:$PATH"
+          chmod +x build_scripts/OSX/deploy-macos.sh
+          ./build_scripts/OSX/deploy-macos.sh
+          ls -lh Build-cmake/*.dmg
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: Build-cmake/*.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows (UCRT64 / Qt6 / Portable)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup MSYS2 (UCRT64)
+        uses: msys2/setup-msys2@40677d36a502eb2cf0fb808cc9dec31bf6152638 # v2.28.0
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            base-devel
+            git
+            perl
+            ruby
+            zip
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-doxygen
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-multimedia
+            mingw-w64-ucrt-x86_64-qt6-svg
+            mingw-w64-ucrt-x86_64-qt6-5compat
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-libbotan
+            mingw-w64-ucrt-x86_64-sqlcipher
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-json-c
+            mingw-w64-ucrt-x86_64-rapidjson
+            mingw-w64-ucrt-x86_64-asio
+            mingw-w64-ucrt-x86_64-libxml2
+            mingw-w64-ucrt-x86_64-libxslt
+            mingw-w64-ucrt-x86_64-speex
+            mingw-w64-ucrt-x86_64-speexdsp
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-bzip2
+            mingw-w64-ucrt-x86_64-zlib
+
+      - name: Init submodules (pinned commits)
+        run: |
+          git submodule update --init \
+            libbitdht/ libretroshare/ openpgpsdk/ retroshare-webui/
+          git submodule update --init --recursive \
+            supportlibs/librnp
+          git submodule update --init \
+            supportlibs/restbed supportlibs/libsam3 \
+            supportlibs/udp-discovery-cpp supportlibs/rapidjson
+          git --no-pager -C libretroshare log --max-count 1 --oneline
+
+      - name: CMake configure
+        run: >
+          cmake -G Ninja -B Build-cmake -S .
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          -DCMAKE_BUILD_TYPE=Release
+          -DRS_DEVELOPMENT_BUILD=OFF
+          -DRS_LIBRETROSHARE_STATIC=OFF -DRS_LIBRETROSHARE_SHARED=ON
+          -DRS_USE_NATIVE_DIALOGS=ON
+          -DRS_RNPLIB=ON -DRS_JSON_API=ON -DRS_WEBUI=ON
+          -DRS_SERVICE_TERMINAL_WEBUI_PASSWORD=ON
+          -DRS_GUI=ON -DRS_SERVICE=ON -DRS_FRIENDSERVER=ON
+          -DRS_PLUGINS=OFF -DRS_FORUM_DEEP_INDEX=OFF
+          -DRS_USE_I2P_SAM3=ON -DRS_BITDHT=ON -DRS_MINIUPNPC=ON
+          -DRS_BRODCAST_DISCOVERY=ON -DRS_SQLCIPHER=ON
+          -DCMAKE_C_FLAGS="-include string.h -include stdint.h"
+          -DCMAKE_CXX_FLAGS="-include cstring -include cstdint -Wno-template-body"
+
+      - name: CMake build
+        run: cmake --build Build-cmake -j3
+
+      - name: Package Windows Portable Archive
+        run: |
+          chmod +x build_scripts/Windows-msys2/deploy-windows.sh
+          ./build_scripts/Windows-msys2/deploy-windows.sh
+          ls -lh Build-cmake/RetroShare-*-Windows-Portable*
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            Build-cmake/RetroShare-*-Windows-Portable*.zip
+            Build-cmake/RetroShare-*-Windows-Portable*.7z
+          if-no-files-found: error
+
+  release:
+    name: Publish Unofficial GitHub Release
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository (metadata only)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+            IS_DRAFT="false"
+            IS_PRERELEASE="true"
+          else
+            if [ -n "$INPUT_TAG" ]; then
+              TAG="$INPUT_TAG"
+            else
+              TAG="v0.6.7-unofficial-$(date -u +%Y%m%d)"
+            fi
+            IS_DRAFT="$INPUT_DRAFT"
+            IS_PRERELEASE="$INPUT_PRERELEASE"
+          fi
+
+          SUPER_SHA=$(git rev-parse --short HEAD)
+          LIBRS_SHA=$(git ls-tree HEAD libretroshare | awk '{print substr($3, 1, 10)}')
+
+          cat > release-notes.md <<EOF
+          > **Unofficial Snapshot Build** — This is an unofficial community build compiled directly from RetroShare's CMake/Qt6 \`master\` tree via GitHub Actions. It is **not** an official release from the RetroShare team.
+
+          ### Build Information
+          - **Super-project commit:** \`${SUPER_SHA}\` (\`${GITHUB_SHA}\`)
+          - **Pinned \`libretroshare\` commit:** \`${LIBRS_SHA}\`
+          - **Build configuration:** CMake + Qt6, \`Release\`, \`RS_DEVELOPMENT_BUILD=OFF\`, \`RS_RNPLIB=ON\`, \`RS_SQLCIPHER=ON\`, \`RS_JSON_API=ON\`, \`RS_WEBUI=ON\`, \`RS_PLUGINS=OFF\` (VOIP & FeedReader excluded on Qt6), autologin disabled.
+          - **License:** AGPL-3.0-or-later (source available in this repository at the tagged commit).
+
+          ### Platform Notes
+          - **Linux (\`.AppImage\`):** Make executable (\`chmod +x RetroShare-*.AppImage\`) and run.
+          - **macOS (\`.dmg\`):** Built for Apple Silicon (\`arm64\`) and ad-hoc code-signed (not Apple-notarized). Gatekeeper may prompt on first launch.
+          - **Windows (\`.zip\`):** Self-contained portable build (unsigned). Extract and run \`retroshare-gui.exe\`. Windows SmartScreen may warn about an unknown publisher.
+
+          ### Checksums
+          Verify downloaded files against \`SHA256SUMS.txt\` (e.g. \`sha256sum -c SHA256SUMS.txt\`).
+          EOF
+
+          FLAGS=(--title "RetroShare Unofficial Snapshot (${TAG})" --notes-file release-notes.md --target "${GITHUB_SHA}")
+          if [ "$IS_DRAFT" = "true" ]; then
+            FLAGS+=(--draft)
+          fi
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          gh release create "$TAG" release-assets/* "${FLAGS[@]}"
