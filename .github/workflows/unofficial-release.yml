@@ -150,15 +150,26 @@ jobs:
         run: |
           HB="$(brew --prefix)"
           QT6="$(brew --prefix qt)"
-          IFLAGS="-I$HB/include"; for d in "$HB"/opt/*/include; do IFLAGS="$IFLAGS -I$d"; done
-          LFLAGS="-L$HB/lib";     for d in "$HB"/opt/*/lib;     do LFLAGS="$LFLAGS -L$d"; done
-          PREFIX="$QT6;$HB";      for d in "$HB"/opt/*;          do PREFIX="$PREFIX;$d"; done
+          OPENSSL3="$(brew --prefix openssl@3)"
+          BOTAN="$(brew --prefix botan)"
+          IFLAGS=""
+          LFLAGS=""
+          PREFIX="$QT6;$OPENSSL3;$BOTAN"
+          for pkg in openssl@3 botan sqlcipher bzip2 zlib libxml2 libxslt miniupnpc json-c asio speex speexdsp ffmpeg rapidjson; do
+            d="$(brew --prefix "$pkg")"
+            if [ -d "$d/include" ]; then IFLAGS="$IFLAGS -I$d/include"; fi
+            if [ -d "$d/lib" ];     then LFLAGS="$LFLAGS -L$d/lib"; fi
+            PREFIX="$PREFIX;$d"
+          done
+          IFLAGS="$IFLAGS -I$HB/include"
+          LFLAGS="$LFLAGS -L$HB/lib"
+          PREFIX="$PREFIX;$HB"
           cmake -G Ninja -B Build-cmake -S . \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$PREFIX" \
             -DQt6_DIR="$QT6/lib/cmake/Qt6" \
-            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
-            -DBOTAN_ROOT_DIR="$(brew --prefix botan)" \
+            -DOPENSSL_ROOT_DIR="$OPENSSL3" \
+            -DBOTAN_ROOT_DIR="$BOTAN" \
             -DRS_DEVELOPMENT_BUILD=OFF \
             -DRS_RNPLIB=ON -DRS_JSON_API=ON -DRS_WEBUI=ON \
             -DRS_SERVICE_TERMINAL_WEBUI_PASSWORD=ON \
